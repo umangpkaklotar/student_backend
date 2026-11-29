@@ -56,6 +56,10 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
         [("student_id", ASCENDING), ("date", ASCENDING)],
         unique=True,
     )
+    await db["attendance"].create_index(
+        [("student_id", ASCENDING), ("class_type", ASCENDING), ("date", ASCENDING)],
+        unique=True,
+    )
     await db["fees"].create_index(
         [("student_id", ASCENDING), ("month", ASCENDING)],
         unique=True,

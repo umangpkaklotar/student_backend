@@ -33,6 +33,39 @@ from app.utils.helpers import (
 router = APIRouter(tags=["Attendance"])
 
 
+MONTH_NAMES = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def normalize_attendance_date(value: Any) -> Optional[str]:
+    """Normalize supported MongoDB date representations to YYYY-MM-DD."""
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return text
+    match = re.fullmatch(r"(\d{1,2})[-/ ]([A-Za-z]{3})[-/ ](\d{4})", text)
+    if match:
+        month = MONTH_NAMES.get(match.group(2).lower())
+        if month:
+            return f"{int(match.group(3)):04d}-{month:02d}-{int(match.group(1)):02d}"
+    match = re.fullmatch(r"(\d{1,2})[-/](\d{1,2})[-/](\d{4})", text)
+    if match:
+        return f"{int(match.group(3)):04d}-{int(match.group(2)):02d}-{int(match.group(1)):02d}"
+    if re.match(r"\d{4}-\d{2}-\d{2}T", text):
+        return text[:10]
+    return None
+
+
+def normalize_attendance_class(value: Dict[str, Any]) -> str:
+    raw = value.get("class_type") or value.get("class_name") or value.get("class")
+    return str(raw).strip().lower() if raw else ""
+
+
 # ==========================================
 # Student Read-Only Endpoints
 # ==========================================
@@ -45,6 +78,7 @@ async def get_my_attendance(
     student: Dict[str, Any] = Depends(get_current_student_profile),
 ) -> Dict[str, Any]:
     """Return the authenticated student's own attendance records for their enrolled class."""
+    server_today = today_date_str()
     active_class = student.get("class_type")
     if not active_class:
         return {
@@ -52,6 +86,8 @@ async def get_my_attendance(
             "enrolled_class": None,
             "records": [],
             "summary": calculate_attendance_summary([]),
+            "server_today": server_today,
+            "month": month.strip() if month and re.fullmatch(r"\d{4}-\d{2}", month.strip()) else current_month_str(),
         }
 
     query: Dict[str, Any] = {"student_id": student["_id"], "class_type": active_class}
@@ -82,10 +118,26 @@ async def get_my_attendance(
 
     docs = (
         await attendance_collection()
-        .find(query)
-        .sort("date", -1)
+        .find({"student_id": student["_id"], "$or": [
+            {"class_type": active_class},
+            {"class_name": active_class},
+            {"class": active_class},
+        ]})
         .to_list(length=1000)
     )
+    docs = [
+        doc for doc in docs
+        if (normalized := normalize_attendance_date(doc.get("date")))
+        and normalized <= server_today
+    ]
+    month_key = None
+    if month and re.fullmatch(r"\d{4}-\d{2}", month.strip()):
+        month_key = month.strip()
+    elif year and month and re.fullmatch(r"\d{4}", year.strip()) and re.fullmatch(r"(0?[1-9]|1[0-2])", month.strip()):
+        month_key = f"{year.strip()}-{int(month.strip()):02d}"
+    if month_key:
+        docs = [doc for doc in docs if normalize_attendance_date(doc.get("date")).startswith(f"{month_key}-")]
+    docs.sort(key=lambda doc: normalize_attendance_date(doc.get("date")) or "", reverse=True)
     records = [serialize_attendance(doc, student) for doc in docs]
     summary = calculate_attendance_summary(docs)
 
@@ -93,6 +145,11 @@ async def get_my_attendance(
         "student": serialize_student(student),
         "records": records,
         "summary": summary,
+        "server_today": server_today,
+        "month": month.strip() if month and re.fullmatch(r"\d{4}-\d{2}", month.strip()) else (
+            f"{year.strip()}-{int(month.strip()):02d}" if year and month and re.fullmatch(r"\d{4}", year.strip()) and re.fullmatch(r"(0?[1-9]|1[0-2])", month.strip())
+            else current_month_str()
+        ),
     }
 
 
@@ -121,11 +178,24 @@ async def get_my_attendance_summary(
 
     all_docs = (
         await attendance_collection()
-        .find({"student_id": student["_id"], "class_type": active_class})
-        .sort("date", -1)
+        .find({"student_id": student["_id"], "$or": [
+            {"class_type": active_class},
+            {"class_name": active_class},
+            {"class": active_class},
+        ]})
         .to_list(length=1000)
     )
-    cur_month_docs = [doc for doc in all_docs if doc["date"].startswith(f"{cur_month}-")]
+    server_today = today_date_str()
+    all_docs = [
+        doc for doc in all_docs
+        if normalize_attendance_date(doc.get("date"))
+        and normalize_attendance_date(doc.get("date")) <= server_today
+    ]
+    all_docs.sort(key=lambda doc: normalize_attendance_date(doc.get("date")) or "", reverse=True)
+    cur_month_docs = [
+        doc for doc in all_docs
+        if normalize_attendance_date(doc.get("date")).startswith(f"{cur_month}-")
+    ]
 
     overall_summary = calculate_attendance_summary(all_docs)
     current_month_summary = calculate_attendance_summary(cur_month_docs)
@@ -134,7 +204,7 @@ async def get_my_attendance_summary(
         m: {"present": 0, "absent": 0} for m in months_window
     }
     for rec in all_docs:
-        m_key = rec["date"][:7]
+        m_key = (normalize_attendance_date(rec.get("date")) or "")[:7]
         if m_key in monthly_map:
             if rec["status"] == "present":
                 monthly_map[m_key]["present"] += 1
@@ -225,12 +295,13 @@ async def mark_attendance(
     now_utc = datetime.now(timezone.utc)
     for student, status_val in resolved_items:
         await attendance_collection().update_one(
-            {"student_id": student["_id"], "date": date_str},
+            {"student_id": student["_id"], "class_type": class_type, "date": date_str},
             {
                 "$set": {
                     "class_type": class_type,
                     "status": status_val,
                     "marked_by": admin_user["_id"],
+                    "updated_at": now_utc,
                 },
                 "$setOnInsert": {
                     "created_at": now_utc,
@@ -267,11 +338,29 @@ async def _fetch_attendance_by_date_impl(
             detail="Future attendance is not allowed.",
         )
 
-    query: Dict[str, Any] = {"date": valid_date}
-    if class_type and class_type.lower() in {"karate", "skating"}:
-        query["class_type"] = class_type.lower()
+    normalized_class = class_type.lower() if class_type else None
+    if normalized_class and normalized_class not in {"karate", "skating"}:
+        raise HTTPException(status_code=400, detail="Invalid class type.")
 
-    docs = await attendance_collection().find(query).to_list(length=1000)
+    candidate_query: Dict[str, Any] = {
+        "$or": [
+            {"class_type": normalized_class},
+            {"class_name": normalized_class},
+            {"class": normalized_class},
+        ]
+    } if normalized_class else {
+        "$or": [
+            {"class_type": {"$in": ["karate", "skating"]}},
+            {"class_name": {"$in": ["karate", "skating"]}},
+            {"class": {"$in": ["karate", "skating"]}},
+        ]
+    }
+    candidates = await attendance_collection().find(candidate_query).to_list(length=10000)
+    docs = [
+        doc for doc in candidates
+        if normalize_attendance_date(doc.get("date")) == valid_date
+        and (not normalized_class or normalize_attendance_class(doc) == normalized_class)
+    ]
     student_oids = list({doc["student_id"] for doc in docs})
     student_map: Dict[ObjectId, Dict[str, Any]] = {}
     if student_oids:
@@ -342,13 +431,20 @@ async def bulk_update_attendance(
         seen_oids.add(student["_id"])
         resolved_items.append((student, entry.status.lower()))
 
-    existing_docs = await attendance_collection().find(
+    candidate_docs = await attendance_collection().find(
         {
             "student_id": {"$in": list(seen_oids)},
-            "date": date_str,
-            "class_type": class_type,
+            "$or": [
+                {"class_type": class_type},
+                {"class_name": class_type},
+                {"class": class_type},
+            ],
         }
-    ).to_list(length=len(seen_oids))
+    ).to_list(length=len(seen_oids) * 4)
+    existing_docs = [
+        doc for doc in candidate_docs
+        if normalize_attendance_date(doc.get("date")) == date_str
+    ]
 
     if not existing_docs:
         raise HTTPException(
@@ -363,11 +459,14 @@ async def bulk_update_attendance(
             continue
         await attendance_collection().update_one(
             {
-                "student_id": student["_id"],
-                "date": date_str,
-                "class_type": class_type,
+                "_id": next(doc["_id"] for doc in existing_docs if doc["student_id"] == student["_id"]),
             },
-            {"$set": {"status": status_val, "marked_by": admin_user["_id"]}},
+            {"$set": {
+                "status": status_val,
+                "marked_by": admin_user["_id"],
+                "updated_at": datetime.now(timezone.utc),
+                "class_type": class_type,
+            }},
         )
         updated_oids.append(student["_id"])
 
@@ -378,9 +477,13 @@ async def bulk_update_attendance(
         )
 
     student_map = {student["_id"]: student for student, _ in resolved_items}
-    updated_docs = await attendance_collection().find(
-        {"student_id": {"$in": updated_oids}, "date": date_str}
-    ).to_list(length=len(updated_oids))
+    updated_candidates = await attendance_collection().find(
+        {"student_id": {"$in": updated_oids}}
+    ).to_list(length=len(updated_oids) * 4)
+    updated_docs = [
+        doc for doc in updated_candidates
+        if normalize_attendance_date(doc.get("date")) == date_str
+    ]
 
     return {
         "message": "Attendance updated successfully.",
@@ -389,6 +492,93 @@ async def bulk_update_attendance(
         "records": [
             serialize_attendance(doc, student_map.get(doc["student_id"]))
             for doc in updated_docs
+        ],
+    }
+
+
+@router.get("/api/admin/attendance/calendar")
+async def get_admin_attendance_calendar(
+    student_id: str = Query(..., description="Student MongoDB ObjectId or STU-XXX code"),
+    class_name: str = Query(..., alias="class_type"),
+    month: Optional[str] = Query(default=None, description="Month YYYY-MM"),
+    year: Optional[str] = Query(default=None, description="Year YYYY"),
+    _: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Return one student's or all students' attendance for an exact month (Admin only)."""
+    server_today = today_date_str()
+    normalized_class = class_name.strip().lower()
+    if normalized_class not in {"karate", "skating"}:
+        raise HTTPException(status_code=400, detail="Invalid class type.")
+
+    if month and re.fullmatch(r"\d{4}-\d{2}", month):
+        selected_month = validate_month_str(month)
+    elif year and month and re.fullmatch(r"\d{4}", year) and re.fullmatch(r"(0?[1-9]|1[0-2])", month):
+        selected_month = f"{year}-{int(month):02d}"
+    elif month and re.fullmatch(r"(0?[1-9]|1[0-2])", month):
+        selected_month = f"{server_today[:4]}-{int(month):02d}"
+    else:
+        selected_month = server_today[:7]
+
+    if selected_month > server_today[:7]:
+        selected_month = server_today[:7]
+
+    if student_id.strip().lower() in {"all", "all_students"}:
+        student_filter: Dict[str, Any] = {}
+        active_students: List[Dict[str, Any]] = []
+        async for student_doc in students_collection().find({
+            "class_type": normalized_class,
+            "status": "active",
+        }):
+            active_students.append(student_doc)
+        student_filter["student_id"] = {"$in": [doc["_id"] for doc in active_students]}
+        student_map = {doc["_id"]: doc for doc in active_students}
+        student_name = None
+        student_code = None
+    else:
+        student = await resolve_student(student_id)
+        if student.get("class_type") != normalized_class:
+            raise HTTPException(status_code=400, detail="Student is not enrolled in the selected class.")
+        student_filter = {"student_id": student["_id"]}
+        student_map = {student["_id"]: student}
+        student_name = student["name"]
+        student_code = student["student_id"]
+
+    candidates = await attendance_collection().find({
+        **student_filter,
+        "$or": [
+            {"class_type": normalized_class},
+            {"class_name": normalized_class},
+            {"class": normalized_class},
+        ],
+    }).to_list(length=1000)
+    docs = [
+        doc for doc in candidates
+        if normalize_attendance_date(doc.get("date"))
+        and normalize_attendance_date(doc.get("date")).startswith(f"{selected_month}-")
+        and normalize_attendance_date(doc.get("date")) <= server_today
+    ]
+    docs.sort(key=lambda doc: normalize_attendance_date(doc.get("date")) or "")
+
+    present = sum(1 for doc in docs if doc.get("status") == "present")
+    absent = sum(1 for doc in docs if doc.get("status") == "absent")
+    total = present + absent
+
+    return {
+        "student_id": student_code if student_code else "all",
+        "student_name": student_name,
+        "class_name": normalized_class,
+        "all_students": student_code is None,
+        "month": selected_month,
+        "server_today": server_today,
+        "summary": {
+            "total": total,
+            "present": present,
+            "absent": absent,
+            "attendance_percentage": round((present / total) * 100, 2) if total else 0.0,
+        },
+        "attendance": [
+            serialize_attendance(doc, student_map.get(doc["student_id"]))
+            for doc in docs
         ],
     }
 
